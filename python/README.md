@@ -4,7 +4,7 @@ Python client for the [Blu Bank](https://blubank.com) HTTP API.
 
 The bank's own gateway speaks protobuf over HTTP/2 and only answers from an
 Iranian IP, so the protocol is handled by the companion
-[`blu-api`](https://github.com/RayanErfan/blu-api) server. This package is a
+[`blu-api`](https://github.com/ErfanRayan2/blu-api) server. This package is a
 thin, typed client for that server.
 
 ```

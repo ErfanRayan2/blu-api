@@ -9,8 +9,8 @@ description = "Python client for the Blu Bank HTTP API"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
-authors = [{ name = "RayanErfan" }]
-maintainers = [{ name = "RayanErfan", email = "rayanerfan@users.noreply.github.com" }]
+authors = [{ name = "ErfanRayan2" }]
+maintainers = [{ name = "ErfanRayan2", email = "erfanrayan2@users.noreply.github.com" }]
 keywords = ["blu", "blubank", "banking", "api", "client", "iran"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -31,11 +31,11 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/RayanErfan/blu-api"
-Repository = "https://github.com/RayanErfan/blu-api"
-Documentation = "https://github.com/RayanErfan/blu-api/blob/main/python/README.md"
-Issues = "https://github.com/RayanErfan/blu-api/issues"
-Contributors = "https://github.com/RayanErfan/blu-api/blob/main/CONTRIBUTORS.md"
+Homepage = "https://github.com/ErfanRayan2/blu-api"
+Repository = "https://github.com/ErfanRayan2/blu-api"
+Documentation = "https://github.com/ErfanRayan2/blu-api/blob/main/python/README.md"
+Issues = "https://github.com/ErfanRayan2/blu-api/issues"
+Contributors = "https://github.com/ErfanRayan2/blu-api/blob/main/CONTRIBUTORS.md"
 
 [project.scripts]
 bluapi = "bluapi.__main__:main"

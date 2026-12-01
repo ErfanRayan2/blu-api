@@ -2,7 +2,7 @@
 
 ## Author and maintainer
 
-- [RayanErfan](https://github.com/RayanErfan) — protocol client, HTTP API, CLI,
+- [ErfanRayan2](https://github.com/ErfanRayan2) — protocol client, HTTP API, CLI,
   Python package, examples and docs.
 
 ## Thanks

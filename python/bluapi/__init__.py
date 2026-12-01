@@ -6,7 +6,7 @@
         print(blu.balance())
 
 The client talks to the companion ``blu-api`` server, which speaks the bank's
-own gateway protocol. See https://github.com/RayanErfan/blu-api.
+own gateway protocol. See https://github.com/ErfanRayan2/blu-api.
 """
 
 from importlib.metadata import PackageNotFoundError, version
