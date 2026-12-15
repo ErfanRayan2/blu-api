@@ -232,12 +232,15 @@ class Api {
     ]);
   }
 
-  transferCreate({ amount, source, dest, method }) {
+  // `reason` is the علت انتقال item id; field 6 (reasonItemId) is what the
+  // gateway expects for Paya (21) and Satna (22) transfers.
+  transferCreate({ amount, source, dest, method, reason }) {
     return this._post('transfer/create', 'TransferCreateRequest', 'TransferCreateResponse', [
       money(amount),
       sourceBlock(source),
       destination(dest),
       P.num(5, method),
+      ...(reason ? [P.str(6, String(reason))] : []),
     ]);
   }
 

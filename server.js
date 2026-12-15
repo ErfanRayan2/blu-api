@@ -246,8 +246,10 @@ app.get('/transfers/scheduled', raw(() => api.scheduledTransfers()));
 app.get('/transfers/:id', raw((req) => api.transferGet(req.params.id)));
 app.post('/transfers/:id/cancel', raw((req) => api.transferCancel(req.params.id)));
 
-// { amount, to, bank?, method?, source? }
+// { amount, to, bank?, method?, source?, reason? }
 // `to` is a card number or IBAN; `bank` is the destination bank code.
+// `reason` is the علت انتقال item id (e.g. 10 for مدیریت نقدینگی); when omitted
+// the gateway's pre-selected item for the chosen method is used.
 //
 // The gateway decides which methods the destination accepts: most destinations
 // support card-to-card (24), but a Blu-to-Blu destination (e.g. a Blu Junior
@@ -266,7 +268,7 @@ app.post('/transfers/:id/cancel', raw((req) => api.transferCancel(req.params.id)
 const METHOD_PREFERENCE = [1, 24, 25, 21, 22];
 
 app.post('/transfers', wrap(async (req, res) => {
-  const { to, bank, method, source } = req.body || {};
+  const { to, bank, method, source, reason } = req.body || {};
   const amount = Number(req.body && req.body.amount);
   if (!Number.isSafeInteger(amount) || amount <= 0) return { error: 'amount must be a positive integer (IRR)' };
   if (typeof to !== 'string' || !to.trim()) return { error: 'to required' };
@@ -302,9 +304,38 @@ app.post('/transfers', wrap(async (req, res) => {
     }
   }
 
+  // Paya (21) and Satna (22) carry a mandatory علت انتقال. The gateway lists
+  // the accepted items in field 8 of the chosen method: 8.4 is the
+  // pre-selected item and 8.5.1 the full list. Default to the pre-selected
+  // item when the caller does not pass `reason`; if they do, it must be one of
+  // the advertised item ids (or labels).
+  const chosenRow = list.find((m) => String((m['1'] || {})['1']) === String(chosen));
+  const reasonBlock = chosenRow && chosenRow['8'];
+  const reasonItems = reasonBlock && reasonBlock['5'] && Array.isArray(reasonBlock['5']['1']) ? reasonBlock['5']['1'] : [];
+  const preselected = reasonBlock && reasonBlock['4'];
+  let reasonId = null;
+  if (reasonBlock) {
+    const asked = reason != null ? String(reason).trim() : '';
+    if (asked) {
+      const hit = reasonItems.find((r) => String(r['1']) === asked || String(r['15']) === asked);
+      if (reasonItems.length && !hit) {
+        return {
+          ok: false,
+          error: 'requested transfer reason is not available for this destination',
+          method: chosen,
+          reasonItemId: asked,
+          availableReasons: reasonItems,
+        };
+      }
+      reasonId = hit ? String(hit['1']) : asked;
+    } else if (preselected && preselected['1'] != null) {
+      reasonId = String(preselected['1']);
+    }
+  }
+
   let created;
   try {
-    created = D.toJson(await api.transferCreate({ amount: { value: amount }, source: src, dest, method: chosen }));
+    created = D.toJson(await api.transferCreate({ amount: { value: amount }, source: src, dest, method: chosen, reason: reasonId || undefined }));
   } catch (e) {
     if (e instanceof BluError) {
       let msg = null;
@@ -315,6 +346,7 @@ app.post('/transfers', wrap(async (req, res) => {
         method: chosen,
         source: src.card,
         destination: to,
+        reasonItemId: reasonId,
         gatewayStatus: e.status,
         message: msg,
         availableMethods: list,
@@ -356,6 +388,7 @@ app.post('/transfers', wrap(async (req, res) => {
       transferId: id,
       source: src.card,
       destination: to,
+      reasonItemId: reasonId,
       availableMethods: list,
       result: created,
     };
@@ -368,6 +401,7 @@ app.post('/transfers', wrap(async (req, res) => {
       method: chosen,
       status: r && r['2'],
       reason: r && r['3'],
+      reasonItemId: reasonId,
       gatewayMessage: gatewayMsg,
       transferId: id,
       source: src.card,
@@ -376,7 +410,7 @@ app.post('/transfers', wrap(async (req, res) => {
       result: created,
     };
   }
-  return { ok: true, method: chosen, source: src.card, destination: to, availableMethods: list, result: created };
+  return { ok: true, method: chosen, reasonItemId: reasonId, source: src.card, destination: to, availableMethods: list, result: created };
 }));
 
 // ---- payments ----

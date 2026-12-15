@@ -42,6 +42,7 @@ renews the token silently, so in practice you log in once.
 ```python
 blu.transfer(1000, "6104335551234567")             # card to card
 blu.transfer(1000, "IR000560611828001111111101", method=bluapi.PAYA)
+blu.transfer(1000, "IR000560611828001111111101", method=bluapi.PAYA, reason=10)
 ```
 
 Amounts are IRR, as a number or a numeric string. Source and destination must
@@ -49,6 +50,14 @@ differ, so the account's own Blu card cannot be the destination. The server
 picks the first method the gateway enables for the destination (Blu-to-Blu
 first, then card-to-card, Pol, Paya, Satna) unless you pass `method`. This moves
 real money.
+
+Paya (`bluapi.PAYA`, `21`) and Satna (`bluapi.SATNA`, `22`) are interbank
+transfers and require a **علت انتقال** (transfer reason). The gateway returns
+the accepted reasons per destination in the method entry at field `8`
+(`8.5.1` is the list). Pass `reason=` (id or label) to choose one; when omitted
+the gateway's pre-selected item is used. For transfers to one of your own
+accounts the only reason the bank accepts is `مدیریت نقدینگی` (id `10`). See
+the main README's "Transfer reason" section for the response layout.
 
 ### Card payments
 

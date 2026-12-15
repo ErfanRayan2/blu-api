@@ -128,7 +128,7 @@ Set `BLU_API_KEY` to require an `x-api-key` header on everything but `/health`.
 | GET | `/transfers/scheduled` | scheduled transfer contracts |
 | GET | `/transfers/:id` | one transfer |
 | POST | `/transfers/:id/cancel` | cancel a transfer |
-| POST | `/transfers` | `{amount,to,bank?,method?,source?}` |
+| POST | `/transfers` | `{amount,to,bank?,method?,source?,reason?}` |
 | GET | `/charge/recent-phones` | recent top-up numbers |
 | GET | `/internet/recent-phones` | recent internet packages |
 | GET | `/bill/favorites` | saved bills |
@@ -180,6 +180,60 @@ or a numeric string.
 در همه پاسخ‌ها روش انتخابی و فهرست کامل روش‌های قابل‌استفاده برای آن مقصد وجود
 دارد. مبلغ باید عدد صحیح مثبت به ریال باشد (عدد یا رشتهٔ عددی)؛ کارت مبدأ
 به‌صورت پیش‌فرض کارت حساب کاربر است و با `source` قابل تغییر است.
+
+### Transfer reason (علت انتقال) — Paya & Satna
+
+Paya (`21`) and Satna (`22`) are the interbank rails, and the Central Bank
+directive requires a **علت انتقال** (transfer reason) for them. The other
+methods — Blu-to-Blu (`1`), card-to-card (`24`) and instant/Pol (`25`) — do not
+ask for one.
+
+The gateway publishes the reasons it accepts for each destination inside the
+`availableMethods` entry of the method, at field `8`:
+
+| field | meaning |
+| --- | --- |
+| `8.1` | the label, `علت انتقال` |
+| `8.2` | the directive note, `مطابق دستورالعمل بانک مرکزی` |
+| `8.4` | the pre-selected item, `{ "1": "<reason id>", "15": "<label>" }` |
+| `8.5.1` | the full list of items accepted for that destination/method |
+
+Recorded example (`example/output/transfers_create.json`):
+
+```json
+"8": {
+  "1": "علت انتقال",
+  "2": "مطابق دستورالعمل بانک مرکزی",
+  "4": { "1": "10", "15": "مدیریت نقدینگی" },
+  "5": { "1": [ { "1": "10", "15": "مدیریت نقدینگی" } ] }
+}
+```
+
+Available reasons seen in the recording:
+
+| reason id | label |
+| --- | --- |
+| `10` | مدیریت نقدینگی (liquidity management) |
+
+**Own-account rule:** when the destination is one of your own accounts and the
+method is Paya or Satna, the reason is **only** `مدیریت نقدینگی` (id `10`). The
+list is destination-dependent — read `8.5.1` from the gateway's response for
+the actual destination; for third-party destinations it may contain additional
+items.
+
+`/transfers` accepts an optional `reason` (the item id, e.g. `10`; a label is
+also accepted) and sends it as `reasonItemId`. When it is omitted the gateway's
+pre-selected item at `8.4` is used, so an own-account Paya/Satna transfer still
+defaults to `10` (`مدیریت نقدینگی`). An id not offered in `8.5.1` is rejected
+with `ok:false` and the `availableReasons` list, without submitting.
+
+**علت انتقال برای پایا و ساتنا:** برای روش‌های `21` (پایا) و `22` (ساتنا)
+گیتوی «علت انتقال» را در فیلد `8` پاسخ فهرست روش‌های قابل‌استفاده برمی‌گرداند:
+`8.1` عنوان، `8.2` توضیح («مطابق دستورالعمل بانک مرکزی»)، `8.4` گزینهٔ
+انتخاب‌شده و `8.5.1` فهرست گزینه‌های مجاز. در نمونهٔ ضبط‌شده تنها گزینه
+`10` با عنوان «مدیریت نقدینگی» است. **اگر مقصد یکی از حساب‌های خودتان باشد**،
+برای پایا و ساتنا تنها علت مجاز «مدیریت نقدینگی» (کد `10`) است؛ برای مقاصد
+دیگر فهرست را از همان پاسخ گیتوی (`8.5.1`) بخوانید.
 
 ### Finding a transaction
 

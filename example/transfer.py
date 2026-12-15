@@ -16,6 +16,9 @@ Optional fields:
   method  1 Blu-to-Blu, 24 card-to-card, 25 instant, 21 Paya, 22 Satna
           (default: the first one the gateway enables, in that order)
   source  {"card": "...", "bank": "..."} to override the source card
+  reason  علت انتقال item id for Paya/Satna, e.g. 10 (مدیریت نقدینگی);
+          defaults to the gateway's pre-selected item. Pass it as the third
+          argument: python3 transfer.py 1000 6037... 10
 
 This moves real money. The default is 1,000 IRR.
 
@@ -35,7 +38,11 @@ else:
     if not to:
         sys.exit("no recent card to send to, pass one: python3 transfer.py 1000 6037...")
 
-result = blu.post("transfers", {"amount": amount, "to": to})
+reason = sys.argv[3] if len(sys.argv) > 3 else None
+payload = {"amount": amount, "to": to}
+if reason:
+    payload["reason"] = reason
+result = blu.post("transfers", payload)
 blu.show(f"Transfer {amount} IRR to {to}", result)
 
 receipt = (result.get("result") or {}).get("3") or {}

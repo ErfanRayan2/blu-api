@@ -329,6 +329,7 @@ class Client:
         bank: Optional[str] = None,
         method: Optional[int] = None,
         source: Optional[Dict[str, str]] = None,
+        reason: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """Send money.
 
@@ -342,6 +343,10 @@ class Client:
             ``1 → 24 → 25 → 21 → 22`` (e.g. ``بلو به بلو`` for Blu-Junior cards).
         :param source: ``{"card": ..., "bank": ...}`` to override the source
             card.
+        :param reason: the علت انتقال item id (or label), e.g. ``10`` for
+            ``مدیریت نقدینگی``. Paya/Satna transfers require one; omit it to
+            use the gateway's pre-selected item (``10`` when the destination
+            is one of your own accounts).
 
         The server resolves the owner, picks the source card and asks the
         gateway which methods are available before submitting. Source and
@@ -362,6 +367,8 @@ class Client:
             body["bank"] = bank
         if source:
             body["source"] = source
+        if reason is not None:
+            body["reason"] = reason
         return self._post("transfers", body)
 
     def transfer_get(self, transfer_id: str) -> Dict[str, Any]:
