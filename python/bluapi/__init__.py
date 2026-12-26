@@ -11,7 +11,7 @@ own gateway protocol. See https://github.com/ErfanRayan2/blu-api.
 
 from importlib.metadata import PackageNotFoundError, version
 
-from .client import CARD_TO_CARD, INSTANT, PAYA, SATNA, Client
+from .client import BLU_TO_BLU, CARD_TO_CARD, INSTANT, PAYA, POL, SATNA, Client
 from .errors import ApiError, BluApiError, GatewayError, ServerUnreachable, TransferError
 
 try:
@@ -26,8 +26,10 @@ __all__ = [
     "GatewayError",
     "ServerUnreachable",
     "TransferError",
+    "BLU_TO_BLU",
     "CARD_TO_CARD",
     "INSTANT",
+    "POL",
     "PAYA",
     "SATNA",
     "__version__",

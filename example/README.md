@@ -50,8 +50,8 @@ Set `BLU_BASE` if the server is not on `http://127.0.0.1:8088`, and
 | `blu.py` | the client every script imports |
 | `login.py` | start a session |
 | `otp.py` | finish a fresh-device login |
-| `logout.py` | drop the session |
-| `transfer.py` | send money |
+| `logout.py` | invalidate the gateway session, then clear it locally |
+| `transfer.py` | send money (account/card source rules, reason, settle code) |
 | `methods/card_otp.py` | dynamic second password for a card |
 | `methods/transaction_find.py` | one transaction by its receipt number |
 | `methods/payment_links.py` | business links, payments and the general link |
@@ -99,6 +99,12 @@ code from the phone.
   only resolves ids minted by the two-step `transfer/init` + `submit` flow, and
   `transfer/create` — the one-shot route used by `transfer.py` — returns a
   different kind of id.
+- Transfer method metadata drives the reason (علت انتقال), credentials and
+  high-capacity flow: account rails (`1`, `21`, `22`, `25`) need the 4-digit
+  رمز تراکنش, card rails need `cvv2`/`pin2` (رمز دوم)/`expirationDate` unless
+  method `24` (`SHETAB_NO_CREDENTIAL`), and methods with field `12`
+  `requiresAttachments` continue through `transfer/init` → document upload →
+  `transfer/submit`.
 - `identities` is the one route that takes JSON rather than protobuf.
 - A few routes answer `null` when the account has nothing to show, for example
   `junior` and `onboarding`.

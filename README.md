@@ -61,21 +61,34 @@ Recovered from the PWA bundle and verified live:
    token alone is not enough — the gateway answers 401.
 5. The token is an RS256 JWT from WSO2 API Manager with a 900 s TTL.
 
-### Session persistence
+### Session persistence and lifecycle
 
-The device id is a random UUID that is written to `data/sessions.json` and reused
-forever. Once a device has completed an OTP it is **trusted**, and login returns
-the token straight away with no OTP. That is what makes the tool usable:
+The token, its expiry, the device id, the ECDH private key and the credentials
+live in `data/sessions.json` (mode `0600`), one slot per username. A device that
+has completed an OTP is **trusted**, so later token renewals on that device do
+not ask for another OTP.
 
-- the token, its expiry, the device id, the ECDH private key and the credentials
-  live in `data/sessions.json` (mode `0600`), one slot per username;
-- `ensure()` hands back a live token, and silently re-logs-in when it has run
-  out — no OTP, no user interaction;
-- a 401 on any call triggers one renewal and a retry;
-- concurrent callers share a single renewal round trip.
+- An interactive login (`npm run login` / `POST /login` / `blu.login`) always
+  creates a fresh device id. If a session for the **same username** is still
+  alive, its gateway session is invalidated first — creating a new session while
+  an old one is active makes the bank ask for video authentication. Other
+  usernames' sessions are left untouched.
+- `ensure()` hands back a live token and renews it silently (`login` with
+  `keep: true`) when it has run out. Renewal reuses the trusted device and never
+  invalidates the session.
+- A 401 on any call triggers one renewal and a retry; concurrent callers share a
+  single renewal round trip.
+- Logout (`npm run logout` / `POST /logout` / `blu.logout`) calls
+  `session/invalidate` on the gateway first, then clears the local slot in a
+  `finally`-style step. If gateway invalidation fails the local slot is still
+  cleared and the error is reported, matching the PWA.
+- `GET /sessions` lists the account's gateway sessions/devices (`session/list`)
+  and `POST /sessions/terminate` terminates selected device ids
+  (`session/terminate/device`).
 
 So the session survives restarts and renews itself for as long as the bank keeps
-trusting the device. `npm run logout` wipes it.
+trusting the device. `npm run logout` invalidates it instead of only forgetting
+the local copy.
 
 ## Layout
 
@@ -86,7 +99,8 @@ trusting the device. `npm run logout` wipes it.
 | `src/client.js` | device identity, key exchange, login, OTP, HTTP/2 transport |
 | `src/session.js` | on-disk session store |
 | `src/api.js` | one method per gateway route |
-| `src/derive.js` | balance / source-card extraction |
+| `src/derive.js` | balance / source extraction and raw protobuf parsers |
+| `src/transfer.js` | transfer method/reason/credential validation helpers |
 | `server.js` | HTTP API |
 | `cli.js` | login, OTP, status, raw calls |
 | `example/` | Python examples, one per endpoint, plus captured responses |
@@ -100,9 +114,11 @@ Set `BLU_API_KEY` to require an `x-api-key` header on everything but `/health`.
 | --- | --- | --- |
 | GET | `/health` | liveness |
 | GET | `/status` | login state, token TTL |
-| POST | `/login` | `{username,password}`; reports `otpRequired` |
+| POST | `/login` | `{username,password}`; invalidates the same user's old session, reports `otpRequired` |
 | POST | `/otp` | `{code}` to finish a fresh-device login |
-| POST | `/logout` | drop the stored session |
+| POST | `/logout` | invalidate the gateway session, then clear the local slot |
+| GET | `/sessions` | gateway sessions/devices for the account |
+| POST | `/sessions/terminate` | `{deviceIds:[...]}` terminate sessions |
 | GET | `/profile` | identity, phone, party id |
 | GET | `/profiles` | all profiles; `?types=1,2,3` filters locally |
 | GET | `/profiles/summary` | parsed profiles plus openable account kinds |
@@ -128,7 +144,10 @@ Set `BLU_API_KEY` to require an `x-api-key` header on everything but `/health`.
 | GET | `/transfers/scheduled` | scheduled transfer contracts |
 | GET | `/transfers/:id` | one transfer |
 | POST | `/transfers/:id/cancel` | cancel a transfer |
-| POST | `/transfers` | `{amount,to,bank?,method?,source?,reason?}` |
+| POST | `/transfers` | `{amount,to,bank?,method?,source?,reason?,note?,settleCode?,...}` |
+| POST | `/transfers/init` | high-capacity step 1: returns `transactionId` and attachment requirements |
+| POST | `/transfers/:transactionId/documents` | high-capacity step 2: register and upload one attachment (`{data,contentType,type?}`) |
+| POST | `/transfers/:transactionId/submit` | high-capacity step 3: submit `{attachments:[...]}` |
 | GET | `/charge/recent-phones` | recent top-up numbers |
 | GET | `/internet/recent-phones` | recent internet packages |
 | GET | `/bill/favorites` | saved bills |
@@ -143,30 +162,87 @@ Set `BLU_API_KEY` to require an `x-api-key` header on everything but `/health`.
 | GET | `/contacts` | recent contacts |
 | GET | `/raw/{path}` | escape hatch, `?req=&resp=` message types |
 
-Transfer methods: `1` Blu-to-Blu (بلو به بلو, free), `24` card-to-card, `25`
-instant (Pol), `21` Paya, `22` Satna. The gateway reports which methods a
-destination accepts, and `/transfers` picks the first enabled one in preference
-order `1 → 24 → 25 → 21 → 22` — a requested `method` is only honored when the
-gateway lists it as enabled. If no method is enabled the call fails with the
-gateway's reason instead of submitting.
+Transfer methods: `1` Blu-to-Blu (بلو به بلو), `24` card-to-card (کارت به کارت),
+`25` instant/POL (پل), `21` Paya (پایا), `22` Satna (ساتنا). The gateway reports
+which methods a destination accepts, and `/transfers` picks the first enabled
+one (field `3`) in preference order `1 → 24 → 25 → 21 → 22` — a requested
+`method` is only honored when the gateway lists it as enabled. Disabled rows
+carry a state (`6`) and dialog (`10`) instead; if no method is enabled the call
+fails with the gateway's reason instead of submitting.
+
+The method entry also carries `sourceType` (`2`): `1` account-source
+(`1/21/22/25`) or `2`/`4` card-source (`24`). The server selects the matching
+source automatically (`source.accountNumber`/`source.bank` for account rails,
+the account's own card or supplied `source.card` for card rails), and validates
+the credentials for that rail before calling the gateway:
+
+- **Account-source rails** (`بلو به بلو`, `پل`, `پایا`, `ساتنا`) send the source
+  account's **4-digit transaction PIN** (رمز تراکنش) in `pin` (or
+  `source.pin`), sealed with the session key. It is **not** an SMS code and
+  **not** the 6-digit dynamic second password (رمز دوم پویا). A missing or
+  non-4-digit value returns `ok:false` before any transfer is submitted.
+- **Card-source rails** (`کارت به کارت`, etc.) send `cvv2` (3–4 digits), `pin2`
+  (رمز دوم, 5–12 digits — the 6-digit dynamic password from `/cards/:card/otp`
+  is accepted here) and `expirationDate` (`YYYY-MM` or `YYYY/MM`, e.g.
+  `1405-08`), either at the top level or inside `source.credential`.
+  `SHETAB_NO_CREDENTIAL` / method `24` skips card credentials, matching the PWA.
+- **Settle code (کد تسویه):** the owner lookup reports `settleCodeNecessity`
+  (`necessary` / `unnecessary` / `unspecified`). For account-source transfers
+  other than IPCS/Pol (`25`), when it is `necessary`, pass `settleCode`.
+  Card-source and Pol transfers never ask for one.
+
+The method entry's field `12` `requiresAttachments` marks a **high-capacity**
+transfer. In that case `/transfers` stops after `transfer/init` and returns
+`ok:null`, `requiresAttachments:true`, the `transactionId` and the gateway's
+`requiredAttachments` / `instruction`. Upload each document with
+`POST /transfers/:transactionId/documents` (`{data:<base64>, contentType, type?}`):
+the server hashes the bytes with SHA-256, calls `transfer/document/upload`, PUTs
+the bytes to the presigned URI, and returns an `attachment` object. Submit all
+attachments with `POST /transfers/:transactionId/submit` (`{attachments:[...]}`);
+`CONSENT_VIDEO` is sorted last as in the PWA. `POST /transfers/init` exposes
+step 1 directly.
 
 The response reports the outcome honestly: `ok:true` only when the receipt says
 انتقال موفق. A gateway rejection answers `502` with the bank's own message, a
 failed receipt answers `ok:false` with the parsed status and reason, and a reply
 with no receipt at all is looked up by transfer id and otherwise answers
-`ok:null` rather than guessing. Every response includes the chosen method and
-the full list of methods the destination accepts. The source card defaults to
-the account's own card; pass `source` to override it. `amount` may be a number
-or a numeric string.
+`ok:null` rather than guessing. Every response includes the chosen method, the
+source kind and the full list of methods the destination accepts. `amount` may
+be a number or a numeric string.
 
 ### انتقال وجه — شرح فارسی
 
-«انتقال وجه» چند روش دارد: «بلو به بلو» (برای کارت‌های خود بانک، از جمله
-کارت جونیور، رایگان است) و «کارت به کارت» (با کارمزد). گیتوی بانک خودش
-می‌گوید برای مقصد موردنظر کدام روش فعال است؛ `/transfers` اولین روش فعال را
+«انتقال وجه» چند روش دارد: «بلو به بلو» (روش `۱`)، «کارت به کارت» (روش `۲۴`)،
+«پل» (روش `۲۵`)، «پایا» (روش `۲۱`) و «ساتنا» (روش `۲۲`). گیتوی بانک خودش
+می‌گوید برای مقصد موردنظر کدام روش فعال است (فیلد `۳` فعال؛ ردیف‌های غیرفعال
+فیلد `۶` وضعیت و فیلد `۱۰` پیام راهنما دارند)؛ `/transfers` اولین روش فعال را
 به ترتیب اولویت `۱ → ۲۴ → ۲۵ → ۲۱ → ۲۲` انتخاب می‌کند، و اگر `method` را
 صریح بدهید فقط وقتی از آن استفاده می‌کند که گیتوی آن را فعال اعلام کرده باشد.
 اگر هیچ روشی فعال نباشد، درخواست با دلیل همان گیتوی رد می‌شود.
+
+نوع مبدأ از فیلد `sourceType` (فیلد `۲` روش) خوانده می‌شود:
+
+- **روش‌های حساب‌محور** (`بلو به بلو`، `پل`، `پایا`، `ساتنا`): مبدأ حساب است و
+  باید «رمز تراکنش» ۴ رقمی حساب در `pin` (یا `source.pin`) فرستاده شود. این
+  رمز نه کد پیامکی است و نه «رمز دوم پویا»ی ۶ رقمی؛ اگر خالی یا غیر ۴ رقمی
+  باشد درخواست پیش از ارسال به گیتوی با `ok:false` رد می‌شود.
+- **روش‌های کارت‌محور** (مثل «کارت به کارت»): مبدأ کارت است و مدارک کارت شامل
+  `cvv2` (۳ یا ۴ رقم)، `pin2` («رمز دوم»، ۵ تا ۱۲ رقم؛ «رمز دوم پویا»ی ۶ رقمی
+  از `/cards/:card/otp` اینجا پذیرفته است) و `expirationDate` (به شکل
+  `YYYY-MM` یا `YYYY/MM` مثل `1405-08`) هستند. روش `۲۴` (شتاب بدون مدارک /
+  `SHETAB_NO_CREDENTIAL`) مدارک کارت نمی‌خواهد.
+- **کد تسویه:** پاسخ استعلام مالکیت مقصد `settleCodeNecessity` را برمی‌گرداند.
+  برای انتقال‌های حساب‌محور به‌جز «پل» (`۲۵`)، اگر مقدار آن `necessary` بود باید
+  `settleCode` فرستاده شود. انتقال‌های کارت‌محور و «پل» کد تسویه نمی‌خواهند.
+
+اگر فیلد `۱۲` روش `requiresAttachments` باشد، انتقال «سقف بالا» است: `/transfers`
+فقط مرحلهٔ `transfer/init` را انجام می‌دهد و با `ok:null` و
+`requiresAttachments:true` شناسهٔ `transactionId`، مدارک لازم و راهنما را
+برمی‌گرداند. سپس هر مدرک را با `POST /transfers/:transactionId/documents`
+(شامل `data` به base64، `contentType` و `type` اختیاری) بارگذاری کنید و در
+پایان با `POST /transfers/:transactionId/submit` و `{attachments:[...]}` ثبت
+کنید. ترتیب `CONSENT_VIDEO` مثل اپلیکیشن در انتها قرار می‌گیرد. `POST
+/transfers/init` همین مرحلهٔ اول را مستقیم اجرا می‌کند.
 
 نتیجه انتقال همیشه صادقانه گزارش می‌شود:
 
@@ -177,63 +253,57 @@ or a numeric string.
 - اگر پاسخ هیچ رسیدی نداشته باشد، با شناسهٔ انتقال دوباره پرسیده می‌شود و در
   غیر آن صورت `ok:null` برمی‌گردد تا نتیجه حدس زده نشود.
 
-در همه پاسخ‌ها روش انتخابی و فهرست کامل روش‌های قابل‌استفاده برای آن مقصد وجود
-دارد. مبلغ باید عدد صحیح مثبت به ریال باشد (عدد یا رشتهٔ عددی)؛ کارت مبدأ
-به‌صورت پیش‌فرض کارت حساب کاربر است و با `source` قابل تغییر است.
+در همه پاسخ‌ها روش انتخابی، نوع مبدأ و فهرست کامل روش‌های قابل‌استفاده برای آن
+مقصد وجود دارد. مبلغ باید عدد صحیح مثبت به ریال باشد (عدد یا رشتهٔ عددی).
 
-### Transfer reason (علت انتقال) — Paya & Satna
+### Transfer reason (علت انتقال)
 
-Paya (`21`) and Satna (`22`) are the interbank rails, and the Central Bank
-directive requires a **علت انتقال** (transfer reason) for them. The other
-methods — Blu-to-Blu (`1`), card-to-card (`24`) and instant/Pol (`25`) — do not
-ask for one.
+**علت انتقال** is driven by the metadata the gateway returns for the chosen
+method at field `8` — not by a hard-coded method list. Depending on the
+destination and amount:
 
-The gateway publishes the reasons it accepts for each destination inside the
-`availableMethods` entry of the method, at field `8`:
+- `8.3` is `mandatory` (`"1"` means the reason is required, e.g. Parsian 100k on
+  Pol `25`, or Blu-to-Blu `1` at high amounts);
+- `8.4` is the gateway's pre-selected/suggested item (`LocalizableString`);
+- `8.5` is the repeated `reasonItems` list (`TransferReason`: `1` label/id,
+  `2` required attachments); `8.4`/`8.5` can also appear as single objects
+  rather than arrays.
 
-| field | meaning |
-| --- | --- |
-| `8.1` | the label, `علت انتقال` |
-| `8.2` | the directive note, `مطابق دستورالعمل بانک مرکزی` |
-| `8.4` | the pre-selected item, `{ "1": "<reason id>", "15": "<label>" }` |
-| `8.5.1` | the full list of items accepted for that destination/method |
-
-Recorded example (`example/output/transfers_create.json`):
+Example:
 
 ```json
 "8": {
   "1": "علت انتقال",
   "2": "مطابق دستورالعمل بانک مرکزی",
-  "4": { "1": "10", "15": "مدیریت نقدینگی" },
-  "5": { "1": [ { "1": "10", "15": "مدیریت نقدینگی" } ] }
+  "3": "1",
+  "5": { "1": { "1": { "1": "LMAP", "15": "سرمایه‌گذاری" } } }
 }
 ```
 
-Available reasons seen in the recording:
+`/transfers` accepts an optional `reason` (the item id such as `10` or `LMAP`,
+or its label) and sends it as `reasonItemId` (field `6`). Selection follows the
+PWA:
 
-| reason id | label |
-| --- | --- |
-| `10` | مدیریت نقدینگی (liquidity management) |
+- Reasons are only considered when the method actually lists items
+  (`8.5`/`8.4`). If no items are listed, no reason is sent.
+- When `mandatory` is false the transfer may proceed without one; a single
+  optional item is **not** auto-selected.
+- When `mandatory` is true and exactly one item exists, that item is selected
+  automatically.
+- When `mandatory` is true and several items exist, `reason` is required and
+  the response lists `availableReasons`.
+- A requested id/label that is not in the item list is rejected with `ok:false`
+  and `availableReasons` without submitting.
 
-**Own-account rule:** when the destination is one of your own accounts and the
-method is Paya or Satna, the reason is **only** `مدیریت نقدینگی` (id `10`). The
-list is destination-dependent — read `8.5.1` from the gateway's response for
-the actual destination; for third-party destinations it may contain additional
-items.
-
-`/transfers` accepts an optional `reason` (the item id, e.g. `10`; a label is
-also accepted) and sends it as `reasonItemId`. When it is omitted the gateway's
-pre-selected item at `8.4` is used, so an own-account Paya/Satna transfer still
-defaults to `10` (`مدیریت نقدینگی`). An id not offered in `8.5.1` is rejected
-with `ok:false` and the `availableReasons` list, without submitting.
-
-**علت انتقال برای پایا و ساتنا:** برای روش‌های `21` (پایا) و `22` (ساتنا)
-گیتوی «علت انتقال» را در فیلد `8` پاسخ فهرست روش‌های قابل‌استفاده برمی‌گرداند:
-`8.1` عنوان، `8.2` توضیح («مطابق دستورالعمل بانک مرکزی»)، `8.4` گزینهٔ
-انتخاب‌شده و `8.5.1` فهرست گزینه‌های مجاز. در نمونهٔ ضبط‌شده تنها گزینه
-`10` با عنوان «مدیریت نقدینگی» است. **اگر مقصد یکی از حساب‌های خودتان باشد**،
-برای پایا و ساتنا تنها علت مجاز «مدیریت نقدینگی» (کد `10`) است؛ برای مقاصد
-دیگر فهرست را از همان پاسخ گیتوی (`8.5.1`) بخوانید.
+**علت انتقال بر اساس متادیتای گیتوی:** الزام «علت انتقال» ثابت نیست و به مقصد
+و مبلغ بستگی دارد؛ مثلاً «پل» (`۲۵`) می‌تواند در برخی مقادیر اجباری باشد و
+«بلو به بلو» (`۱`) در مبالغ بالا می‌تواند علت و مدارک بخواهد. معیار، فیلد `۸`
+روش انتخابی است: `۸.۳` اجباری بودن، `۸.۴` گزینهٔ پیشنهادی و `۸.۵` فهرست
+`reasonItems`. اگر فهرستی وجود نداشته باشد دلیلی فرستاده نمی‌شود؛ اگر
+`mandatory` نباشد می‌توان بدون دلیل ادامه داد و گزینهٔ تکی اختیاری به‌طور
+خودکار انتخاب نمی‌شود؛ اگر `mandatory` باشد و تنها یک گزینه وجود داشته باشد
+خودکار انتخاب می‌شود؛ اگر چند گزینه باشد باید `reason` (شناسه یا عنوان) داد.
+شناسه یا عنوانی که در فهرست مجاز نباشد پیش از ارسال رد می‌شود.
 
 ### Finding a transaction
 
@@ -326,7 +396,7 @@ no gateway contract yet, the links are still created but `validate` answers
 with an `invalid` reason (`امکان پرداخت این لینک وجود ندارد`) and the general
 link carries a `notice` saying gateway payment is disabled.
 
-### Dynamic second password
+### Dynamic second password (رمز دوم پویا)
 
 Card payments ask for a رمز دوم پویا (dynamic second password) instead of the
 static CVV2. It is six digits, single use, and the server starts a two-minute
@@ -337,6 +407,9 @@ curl -s localhost:8088/cards/6104335551234567/otp
 {"code":"123456","otpRequest":"73443","validFrom":1793282709,"expiresIn":120,"expiresAt":1793282829000}
 ```
 
+Pass that six-digit code as `pin2` (with `cvv2` and `expirationDate`) for
+card-source transfers; it is **not** the 4-digit account transaction PIN
+(رمز تراکنش) used by account-source rails (بلو به بلو / پل / پایا / ساتنا).
 The card is the full PAN — `/cards/all` carries it, `/cards` only the masked
 one. The password comes back sealed under the session key and is opened locally,
 so it never crosses the wire in clear. Fetch it right before paying, not in
@@ -348,6 +421,9 @@ advance.
 node cli.js login [user] [pass]
 node cli.js otp <code>
 node cli.js status
+node cli.js logout                  # invalidate gateway session, then clear locally
+node cli.js sessions
+node cli.js session-terminate <deviceId...>
 node cli.js balance
 node cli.js profiles
 node cli.js accounts
@@ -359,7 +435,6 @@ node cli.js payment-link-create <amount> [description]
 node cli.js payment-link-validate <id> [amount]
 node cli.js payment-link-receipt <id>
 node cli.js transaction-find <receipt>
-node cli.js logout
 node cli.js call account/deposit/list/all '{"req":"solutions.saman.bluebank.services.AccountListAllRequest","resp":"...Response"}'
 ```
 

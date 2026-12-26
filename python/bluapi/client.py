@@ -15,6 +15,7 @@ which is faithful but not pretty; the helper methods on this class cover the
 routes that have a stable shape.
 """
 
+import base64
 import json
 import os
 import urllib.error
@@ -30,8 +31,10 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8088"
 DEFAULT_TIMEOUT = 120.0
 
 # Transfer methods accepted by the gateway.
+BLU_TO_BLU = 1
 CARD_TO_CARD = 24
 INSTANT = 25
+POL = INSTANT
 PAYA = 21
 SATNA = 22
 
@@ -141,8 +144,21 @@ class Client:
         return self._post("otp", {"code": code})
 
     def logout(self) -> Dict[str, Any]:
-        """Forget the stored session. The next login needs an OTP again."""
+        """Invalidate the gateway session, then clear the local slot.
+
+        Matches the PWA: ``session/invalidate`` is called first and the local
+        session is cleared even if gateway invalidation fails.
+        """
         return self._post("logout")
+
+    def sessions(self) -> Dict[str, Any]:
+        """Gateway sessions/devices for the logged-in account."""
+        return self._get("sessions")
+
+    def terminate_session(self, device_id: Union[str, Sequence[str]]) -> Dict[str, Any]:
+        """Terminate one or more gateway sessions by device id."""
+        ids = [device_id] if isinstance(device_id, str) else list(device_id)
+        return self._post("sessions/terminate", {"deviceIds": ids})
 
     # ---- account ----
 
@@ -328,48 +344,127 @@ class Client:
         to: str,
         bank: Optional[str] = None,
         method: Optional[int] = None,
-        source: Optional[Dict[str, str]] = None,
+        source: Optional[Dict[str, Any]] = None,
         reason: Optional[Union[int, str]] = None,
+        note: Optional[str] = None,
+        settle_code: Optional[str] = None,
+        pin: Optional[str] = None,
+        cvv2: Optional[str] = None,
+        pin2: Optional[str] = None,
+        expiration_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Send money.
 
         :param amount: in IRR, as a number or a numeric string.
-        :param to: destination card number or IBAN.
+        :param to: destination card number, IBAN, or account number.
         :param bank: destination bank code; inferred from the owner lookup when
             omitted.
-        :param method: one of :data:`CARD_TO_CARD`, :data:`INSTANT`,
-            :data:`PAYA`, :data:`SATNA`. Omit to let the server pick the first
-            method the gateway enables for the destination, in preference order
-            ``1 → 24 → 25 → 21 → 22`` (e.g. ``بلو به بلو`` for Blu-Junior cards).
-        :param source: ``{"card": ..., "bank": ...}`` to override the source
-            card.
-        :param reason: the علت انتقال item id (or label), e.g. ``10`` for
-            ``مدیریت نقدینگی``. Paya/Satna transfers require one; omit it to
-            use the gateway's pre-selected item (``10`` when the destination
-            is one of your own accounts).
+        :param method: one of :data:`BLU_TO_BLU`, :data:`CARD_TO_CARD`,
+            :data:`INSTANT`/:data:`POL`, :data:`PAYA`, :data:`SATNA`. Omit to
+            let the server pick the first method the gateway enables for the
+            destination, in preference order ``1 → 24 → 25 → 21 → 22`` (e.g.
+            ``بلو به بلو`` for Blu-Junior cards).
+        :param source: override the source, e.g.
+            ``{"card": ..., "bank": ...}`` for card rails or
+            ``{"accountNumber": ..., "bank": ...}`` for account rails. Card
+            credentials may be nested under ``credential``.
+        :param reason: the علت انتقال item id (or label), e.g. ``10`` or
+            ``LMAP``. Whether a reason is required comes from the chosen
+            method's gateway metadata (field ``8``), not from a fixed list:
+            Pol (``25``) or Blu-to-Blu (``1``) can require one at some
+            destination/amount combinations, and Paya/Satna are optional when
+            not marked mandatory. A mandatory single item is auto-selected; a
+            mandatory multi-item list requires ``reason``.
+        :param note: optional transfer note (field ``7``).
+        :param settle_code: کد تسویه when the owner lookup requires it for an
+            account-source transfer (non-card and non-Pol).
+        :param pin: 4-digit account transaction PIN (رمز تراکنش) for
+            account-source rails (``1``, ``21``, ``22``, ``25``). This is not
+            an SMS code and not the 6-digit dynamic second password.
+        :param cvv2: card CVV2 (3–4 digits) for card-source rails.
+        :param pin2: second password (رمز دوم, 5–12 digits; the 6-digit رمز دوم
+            پویا from :meth:`card_otp` is accepted) for card-source rails.
+        :param expiration_date: card expiry as ``YYYY-MM`` or ``YYYY/MM``.
+            Card credentials are skipped for method ``24``
+            (``SHETAB_NO_CREDENTIAL``).
 
-        The server resolves the owner, picks the source card and asks the
-        gateway which methods are available before submitting. Source and
-        destination must differ, so the account's own Blu card cannot be the
-        destination.
+        The server resolves the owner, picks the source matching the method's
+        ``sourceType`` and asks the gateway which methods are available before
+        submitting.
 
         ``ok`` is ``True`` only for a successful receipt, ``False`` for a failed
-        one, and ``None`` when the gateway's reply could not be classified.
+        one, and ``None`` when the outcome is unknown or when the chosen method
+        is high-capacity and needs attachments: then the response has
+        ``requiresAttachments: true`` and a ``transactionId`` to finish with
+        :meth:`upload_transfer_document` and :meth:`submit_transfer`.
 
         This moves real money.
         """
         if not amount or not to:
             raise TransferError("amount and to are required")
         body: Dict[str, Any] = {"amount": amount, "to": to}
-        if method is not None:
-            body["method"] = method
-        if bank:
-            body["bank"] = bank
-        if source:
-            body["source"] = source
-        if reason is not None:
-            body["reason"] = reason
+        optional = {
+            "method": method,
+            "bank": bank,
+            "source": source,
+            "reason": reason,
+            "note": note,
+            "settleCode": settle_code,
+            "pin": pin,
+            "cvv2": cvv2,
+            "pin2": pin2,
+            "expirationDate": expiration_date,
+        }
+        for key, value in optional.items():
+            if value is not None:
+                body[key] = value
         return self._post("transfers", body)
+
+    def transfer_init(
+        self,
+        amount: Union[int, str],
+        to: str,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """High-capacity step 1: call ``transfer/init`` directly.
+
+        Accepts the same optional fields as :meth:`transfer` (``bank``,
+        ``method``, ``source``, ``reason``, ``note``, ``settle_code``, ``pin``,
+        ``cvv2``, ``pin2``, ``expiration_date``). Returns ``transactionId``,
+        ``requiredAttachments`` and ``instruction``.
+        """
+        body: Dict[str, Any] = {"amount": amount, "to": to}
+        aliases = {"settle_code": "settleCode", "expiration_date": "expirationDate"}
+        for key, value in kwargs.items():
+            if value is not None:
+                body[aliases.get(key, key)] = value
+        return self._post("transfers/init", body)
+
+    def upload_transfer_document(
+        self, transaction_id: str, data: bytes, content_type: str, attachment_type: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """High-capacity step 2: register and upload one attachment document.
+
+        ``data`` is the raw file bytes (encoded to base64 here). Returns an
+        ``attachment`` object to include in :meth:`submit_transfer`.
+        """
+        body: Dict[str, Any] = {
+            "data": base64.b64encode(data).decode("ascii"),
+            "contentType": content_type,
+        }
+        if attachment_type is not None:
+            body["type"] = attachment_type
+        return self._post(
+            "transfers/" + urllib.parse.quote(transaction_id, safe="") + "/documents",
+            body,
+        )
+
+    def submit_transfer(self, transaction_id: str, attachments: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """High-capacity step 3: submit the transaction id with its attachments."""
+        return self._post(
+            "transfers/" + urllib.parse.quote(transaction_id, safe="") + "/submit",
+            {"attachments": list(attachments)},
+        )
 
     def transfer_get(self, transfer_id: str) -> Dict[str, Any]:
         """Fetch one transfer.

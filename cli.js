@@ -5,7 +5,9 @@
 //   node cli.js login [username] [password]   log in (prompts for what is missing)
 //   node cli.js otp <code>                    finish a login that needs an OTP
 //   node cli.js status                        show the stored session
-//   node cli.js logout                        forget the session
+//   node cli.js logout                        invalidate the gateway session, then clear it
+//   node cli.js sessions                      list gateway sessions/devices
+//   node cli.js session-terminate <id...>     terminate other gateway sessions by device id
 //   node cli.js call <path> [json]            raw gateway call
 //   node cli.js balance                       balances as JSON
 //   node cli.js profiles                      personal/business/legal profiles
@@ -74,7 +76,11 @@ async function main() {
 
   if (cmd === 'otp') {
     const code = rest[0] || (await ask('otp code: '));
-    await client.otpVerify(code);
+    const s = store.load();
+    if (!s) throw new Error('no pending login; run `node cli.js login` first');
+    client.s = s;
+    if (s.privPkcs8) client.restoreKeys();
+    await client.otpVerify(code, null, s.otp);
     console.log('logged in');
     return;
   }
@@ -92,8 +98,28 @@ async function main() {
   }
 
   if (cmd === 'logout') {
-    store.clear();
-    console.log('session cleared');
+    try {
+      const r = await client.logout();
+      console.log(r.invalidated ? 'session invalidated and cleared' : 'session cleared');
+    } catch (e) {
+      console.error('session cleared locally, but gateway invalidation failed:', e.message);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (cmd === 'sessions') {
+    await client.ensure();
+    const current = store.load();
+    out({ sessions: D.sessions(await api.sessionList(), current && current.deviceId) });
+    return;
+  }
+
+  if (cmd === 'session-terminate') {
+    const ids = rest.filter(Boolean);
+    if (!ids.length) throw new Error('usage: session-terminate <deviceId...>');
+    await client.ensure();
+    out({ ok: true, result: D.toJson(await api.sessionTerminateDevice(ids)) });
     return;
   }
 
@@ -208,7 +234,7 @@ async function main() {
     return;
   }
 
-  console.log('usage: node cli.js <login|otp|status|logout|balance|profiles|accounts|cards|transactions|card-otp|transaction-find|payment-links|payment-link-create|payment-link-validate|payment-link-receipt|call>');
+  console.log('usage: node cli.js <login|otp|status|logout|sessions|session-terminate|balance|profiles|accounts|cards|transactions|card-otp|transaction-find|payment-links|payment-link-create|payment-link-validate|payment-link-receipt|call>');
 }
 
 main().catch((e) => {

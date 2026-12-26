@@ -3,22 +3,38 @@
 
 POST /transfers   {"amount": 1000, "to": "6037..."}
 
-`to` is a card number or IBAN. The server resolves the owner, picks the source
-card automatically and asks the gateway which methods are available; the reply
-carries their fees before the transfer is submitted.
+`to` is a destination card number, IBAN, or account number. The server resolves
+the owner, picks the source matching the chosen method's `sourceType` and asks
+the gateway which methods are available and what credentials/reason/settle code
+they need before submitting.
 
 The destination defaults to the first card in your recent-transfer list, which
-is usually a real counterparty. A card of your own works too, but the account's
-own Blu card cannot be used (source and destination must differ).
+is usually a real counterparty. Source and destination must differ.
 
 Optional fields:
-  bank    destination bank code, inferred from the owner lookup when omitted
-  method  1 Blu-to-Blu, 24 card-to-card, 25 instant, 21 Paya, 22 Satna
-          (default: the first one the gateway enables, in that order)
-  source  {"card": "...", "bank": "..."} to override the source card
-  reason  علت انتقال item id for Paya/Satna, e.g. 10 (مدیریت نقدینگی);
-          defaults to the gateway's pre-selected item. Pass it as the third
-          argument: python3 transfer.py 1000 6037... 10
+  bank         destination bank code, inferred from the owner lookup
+  method       1 Blu-to-Blu (بلو به بلو), 24 card-to-card (کارت به کارت),
+               25 instant/Pol (پل), 21 Paya (پایا), 22 Satna (ساتنا)
+               (default: the first one the gateway enables, in that order)
+  source       override the source: {"card": "...", "bank": "..."} for card
+               rails or {"accountNumber": "...", "bank": "..."} for account rails
+  pin          4-digit account transaction PIN (رمز تراکنش) for account-source
+               rails (1, 21, 22, 25) — not an SMS code and not رمز دوم پویا
+  cvv2, pin2,  card credentials for card-source rails; pin2 is the second
+  expirationDate  password (رمز دوم, 5–12 digits, including the 6-digit dynamic
+               password). Method 24 (SHETAB_NO_CREDENTIAL) skips these.
+  settleCode   کد تسویه when the owner lookup says settleCodeNecessity is
+               necessary for a non-card, non-Pol transfer
+  reason       علت انتقال item id or label. Whether it is required comes from
+               the chosen method's field 8 metadata (Pol 25 or Blu-to-Blu 1 can
+               require one at some amounts); a mandatory single item is
+               auto-selected, a mandatory multi-item list requires this.
+               Pass it as the third argument: python3 transfer.py 1000 6037... 10
+  note         optional transfer note
+
+If the chosen method requires attachments (field 12, high-capacity), the reply
+has requiresAttachments: true, ok: null and a transactionId; finish the upload
+and submit steps through /transfers/:transactionId/documents and /submit.
 
 This moves real money. The default is 1,000 IRR.
 

@@ -51,14 +51,13 @@ const METHODS = [
     const dest = { card: pan, bank, formatted: row['1']['2']['3'] };
 
     for (const arg of [{ value: 1000 }, 1000]) {
-      const table = D.toJson(await a.transferMethods(arg, dest));
-      const rows = table['2'] || [];
-      const codes = rows.map((m) => (m['1'] || {})['1']);
+      const rows = D.methods(await a.transferMethods(arg, dest));
+      const codes = rows.map((m) => m.code);
       for (const want of [1, 21, 22, 24, 25]) {
         if (!codes.includes(String(want))) throw new Error(`method ${want} missing from the table`);
       }
-      if (rows.some((m) => typeof m['6'] !== 'string')) throw new Error('a row has no enabled flag');
-      const enabled = rows.filter((m) => m['6'] === '1').map((m) => (m['1'] || {})['1']);
+      if (rows.some((m) => typeof m.enabled !== 'boolean')) throw new Error('a row has no enabled flag');
+      const enabled = rows.filter((m) => m.enabled).map((m) => m.code);
       if (!enabled.length) throw new Error('no enabled method for this destination');
       console.log('transferMethods'.padEnd(24), 'OK', `${typeof arg === 'number' ? 'number' : 'object'} arg, enabled ${enabled.join(',')}`);
     }

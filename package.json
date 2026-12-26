@@ -10,7 +10,8 @@
     "otp": "node cli.js otp",
     "status": "node cli.js status",
     "logout": "node cli.js logout",
-    "balance": "node cli.js balance"
+    "balance": "node cli.js balance",
+    "test": "node test-unit.js"
   },
   "engines": {
     "node": ">=18"

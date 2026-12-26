@@ -3,6 +3,8 @@
 // signed authenticated calls.
 
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
 const http2 = require('http2');
 const C = require('./config');
 
@@ -131,6 +133,23 @@ class BluClient {
   // renewal never needs an OTP.
   async ensure() {
     if (this.s && store.isFresh(this.s)) return this.s;
+    // A client already bound to a session (including the temporary client used
+    // to invalidate another same-username slot) must not silently switch to a
+    // different username from disk. Only consult its own slot.
+    if (this.s && this.s.username) {
+      const same = store.load(this.s.username);
+      if (same && same !== this.s && store.isFresh(same)) {
+        this.s = same;
+        this.restoreKeys();
+        return this.s;
+      }
+      if (this.s.privPkcs8 && (!this.s._priv || !this.s._secret)) this.restoreKeys();
+      if (this.s.username && this.s.password) {
+        await this.refresh();
+        return this.s;
+      }
+      throw new Error('session token expired: run `node cli.js login`');
+    }
     const loaded = store.load();
     if (loaded) {
       this.s = loaded;
@@ -184,8 +203,10 @@ class BluClient {
   }
 
   newDevice() {
-    const prev = store.load();
-    const deviceId = (prev && prev.deviceId) || uuid();
+    // A fresh interactive login always gets a fresh device identity. Reusing a
+    // stored deviceId could reuse another account's slot or run into an active
+    // session; silent token renewal instead goes through login({keep:true}).
+    const deviceId = uuid();
     const kp = X.newKeyPair();
     const privPkcs8 = kp.privateKey.export({ type: 'pkcs8', format: 'der' });
     this.s = {
@@ -196,6 +217,54 @@ class BluClient {
     this.s._priv = kp.privateKey;
     this.s._pub = kp.publicKey;
     return this.s;
+  }
+
+  // Invalidate one stored/active session on the gateway using that session's
+  // own key pair and bearer token, without touching any other username's slot.
+  async _invalidateSessionObject(session) {
+    if (!session || !session.username) return { invalidated: false };
+    const temp = new BluClient();
+    temp.s = { ...session };
+    if (temp.s.privPkcs8) temp.restoreKeys();
+    try {
+      await temp.ensure();
+      const { Api } = require('./api');
+      await new Api(temp).sessionInvalidate();
+      return { invalidated: true };
+    } catch (e) {
+      if (e && (e.status === 401 || e.status === 403)) {
+        return { invalidated: true, alreadyInvalid: true };
+      }
+      if (e && /no longer trusted|no session|session token expired/i.test(String(e.message || ''))) {
+        return { invalidated: true, alreadyInvalid: true };
+      }
+      throw e;
+    }
+  }
+
+  // Logout: invalidate the gateway session first, then clear the local slot in
+  // every case (matching the PWA's try/finally behaviour).
+  async logout() {
+    const active = this.s && this.s.username ? this.s : store.load();
+    let invalidated = false;
+    let error = null;
+    if (active && active.username) {
+      try {
+        const result = await this._invalidateSessionObject(active);
+        invalidated = Boolean(result.invalidated);
+      } catch (e) {
+        error = e;
+      }
+      store.clear(active.username);
+      if (this.s && this.s.username === active.username) this.s = null;
+    } else {
+      this.s = null;
+    }
+    if (error) {
+      error.localCleared = true;
+      throw error;
+    }
+    return { invalidated, username: active && active.username ? active.username : null };
   }
 
   // ---- transport ----
@@ -263,6 +332,39 @@ class BluClient {
     });
   }
 
+  // HTTP/1.1 PUT for a presigned upload URI returned by transfer/document/upload.
+  put(url, body, contentType) {
+    const u = new URL(url);
+    const payload = Buffer.isBuffer(body) ? body : Buffer.from(body || '');
+    const mod = u.protocol === 'http:' ? http : https;
+    const headers = {
+      'user-agent': C.UA,
+      'content-length': payload.length,
+    };
+    if (contentType) headers['content-type'] = contentType;
+    return new Promise((resolve, reject) => {
+      const req = mod.request({
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || undefined,
+        path: u.pathname + u.search,
+        method: 'PUT',
+        headers,
+        agent: u.protocol === 'https:' ? AGENT : undefined,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const out = Buffer.concat(chunks);
+          if (res.statusCode >= 200 && res.statusCode < 300) return resolve(out);
+          reject(new BluError(res.statusCode || 0, out, u.host + u.pathname));
+        });
+      });
+      req.on('error', reject);
+      req.end(payload);
+    });
+  }
+
   // ---- flow ----
 
   async keyExchange() {
@@ -289,13 +391,20 @@ class BluClient {
   }
 
   async login(username, password, { keep = false } = {}) {
-    if (!this.s) this.newDevice();
-    if (!keep) {
-      if (this.s.username !== username) {
-        this.s.profileId = null;
-        this.s.profileRef = null;
-        this.s.profileType = null;
+    if (keep) {
+      if (!this.s) throw new Error('no session to refresh');
+    } else {
+      // The bank treats a second fresh login for the same account while an old
+      // session is still alive as suspicious (video auth). Destroy the old
+      // same-account session first. Other usernames' sessions are untouched.
+      const existing = (this.s && this.s.username === username) ? this.s : store.load(username);
+      if (existing && existing.username === username) {
+        await this._invalidateSessionObject(existing);
+        store.clear(username);
+        if (this.s && this.s.username === username) this.s = null;
       }
+      this.s = null;
+      this.newDevice();
       this.s.username = username;
       this.s.password = password;
     }

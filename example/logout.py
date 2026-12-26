@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Forget the session
+"""Invalidate the session
 
 POST /logout
 
-Deletes data/session.json server-side. The device id goes with it, so the next
-login needs an OTP again.
+Calls session/invalidate on the gateway first, then clears the local session
+slot even if invalidation fails (matching the PWA).
 
 Recorded response: output/logout.json
 """
